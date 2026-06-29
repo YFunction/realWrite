@@ -15,6 +15,8 @@ from typing import Optional, Callable, List
 import serial
 import serial.tools.list_ports
 
+from .log_manager import log as get_logger
+
 
 class RobotController:
     """DexArm 机械臂控制器（线程安全）"""
@@ -27,7 +29,7 @@ class RobotController:
     RESP_UNKNOWN = "unknow command"
 
     # GCode 指令
-    CMD_HOME = "M1111"           # 回 Home
+    CMD_HOME = "M1112"           # 回 Home
     CMD_FAST_MODE = "M2001"      # 快速模式
     CMD_LINEAR_MODE = "M2000"    # 直线模式
     CMD_PEN_MODULE = "M888 P0"   # 夹笔模块
@@ -63,13 +65,18 @@ class RobotController:
     # ---- 串口管理 ----
 
     @staticmethod
-    def list_ports() -> List[str]:
-        """列出可用串口"""
-        return [p.device for p in serial.tools.list_ports.comports()]
+    def list_ports() -> List[tuple]:
+        """列出可用串口，返回 [(device, description), ...]"""
+        return [(p.device, p.description or p.device) for p in serial.tools.list_ports.comports()]
 
-    def connect(self, port: str, timeout: float = 5.0) -> bool:
+    def connect(self, port: str, timeout: float = 10.0) -> bool:
         """
         打开串口并等待 DexArm 启动信号
+
+        DexArm 在不同状态发送不同心跳：
+        - 冷启动（串口打开触发复位）→ 发送 "start"
+        - 热连接（设备已在运行）  → 每秒发送 "wait"
+        两种信号都表示设备存活。
 
         Args:
             port: 串口名称 (如 "COM3")
@@ -81,6 +88,7 @@ class RobotController:
         if self._connected:
             self.disconnect()
 
+        get_logger().info(f"正在打开串口 {port} (115200-8N1)")
         try:
             self._serial = serial.Serial(
                 port=port,
@@ -88,45 +96,111 @@ class RobotController:
                 bytesize=serial.EIGHTBITS,
                 parity=serial.PARITY_NONE,
                 stopbits=serial.STOPBITS_ONE,
-                timeout=0.1,
+                timeout=0.5,
                 write_timeout=1.0,
+                dsrdtr=False,
             )
             self._port_name = port
+            get_logger().info(f"串口 {port} 打开成功")
         except serial.SerialException as e:
+            get_logger().error(f"无法打开串口 {port}", str(e))
             self._notify_error(f"无法打开串口 {port}: {e}")
             return False
 
-        # 等待设备发送 "start"
+        # 等待设备发来存活信号：start 或 wait
+        get_logger().info(f"等待设备存活信号 (超时={timeout}s)...")
         start_time = time.time()
-        self._serial.reset_input_buffer()
-        self._serial.write(b"\r\n")  # 触发唤醒
+        received_lines: List[str] = []
+        device_alive = False
 
         while time.time() - start_time < timeout:
             try:
-                line = self._serial.readline().decode("utf-8", errors="ignore").strip()
-                if self.RESP_START in line.lower():
-                    self._connected = True
-                    self._start_worker()
-                    self._notify_connected(port)
-                    # 初始化：直线模式 + 夹笔模块 + 绝对定位
-                    self._send_raw("M2000")
-                    time.sleep(0.05)
-                    self._send_raw("M888 P0")
-                    time.sleep(0.05)
-                    self._send_raw("G90")
-                    time.sleep(0.05)
-                    self._send_raw("G0 F3000")
-                    return True
+                if self._serial.in_waiting:
+                    line = self._serial.readline().decode("utf-8", errors="ignore").strip()
+                    if line:
+                        received_lines.append(line)
+                        self._notify_response(f"[连接] {line}")
+
+                        low = line.lower()
+                        # 收到 start（冷启动）或 wait（热运行）都表示设备存活
+                        if self.RESP_START in low or "wait" in low:
+                            get_logger().info(f"检测到存活信号: '{line}'")
+                            device_alive = True
+                            break
+                else:
+                    time.sleep(0.1)
             except Exception:
                 pass
 
-        self._serial.close()
-        self._serial = None
-        self._notify_error(f"连接超时：未收到 '{self.RESP_START}' 信号")
-        return False
+        if not device_alive:
+            get_logger().error(f"连接超时: 未收到存活信号 (收到{len(received_lines)}行)")
+            debug_info = "连接失败：未收到 'start' 或 'wait' 信号。"
+            if received_lines:
+                debug_info += f"\n实际收到: {received_lines[:5]}"
+            else:
+                debug_info += (
+                    "\n未收到任何数据，请检查：\n"
+                    "  1. 是否选对了 COM 口？\n"
+                    "  2. 设备是否已上电？\n"
+                    "  3. USB 线是否支持数据传输？"
+                )
+            self._notify_error(debug_info)
+            self._serial.close()
+            self._serial = None
+            return False
+
+        # 设备存活，等待就绪后发送初始化指令
+        self._connected = True
+        time.sleep(0.5)  # 等设备稳定
+
+        # 清空缓冲区中积压的旧数据（start/wait 之后可能还有残留）
+        self._serial.reset_input_buffer()
+
+        # 清空缓冲区中积压的旧数据
+        self._serial.reset_input_buffer()
+
+        # 初始化
+        init_ok = self._init_device()
+        if not init_ok:
+            self._notify_error("设备初始化失败，请重新连接")
+            self._serial.close()
+            self._serial = None
+            self._connected = False
+            return False
+
+        self._start_worker()
+        self._notify_connected(port)
+        return True
+
+    def _init_device(self) -> bool:
+        """初始化设备：模式、模块、坐标系"""
+        commands = [
+            ("M1112", "归零 Home"),
+            ("M2000", "直线模式"),
+            ("M888 P0", "夹笔模块"),
+            ("G90", "绝对定位"),
+            ("G0 F3000", "默认速度"),
+            ("G0 X0 Y230 Z100 F3000", "初始位置 X0 Y230 Z100"),
+        ]
+        for cmd, desc in commands:
+            get_logger().send(desc, cmd)
+            self._serial.write((cmd + self.CMD_TERMINATOR).encode("utf-8"))
+            self._serial.flush()
+            # M1112 Home 需要更长时间
+            wait = 5.0 if "M1112" in cmd else 0.15
+            time.sleep(wait)
+            while self._serial.in_waiting:
+                resp = self._serial.readline().decode("utf-8", errors="ignore").strip()
+                if resp:
+                    get_logger().recv(f"{desc} 响应", resp)
+                    self._notify_response(f"[初始化] {desc}: {resp}")
+            time.sleep(0.05)
+        get_logger().info("设备初始化完成")
+        return True
 
     def disconnect(self):
         """断开串口"""
+        get_logger().info(f"断开串口 {self._port_name}")
         self._connected = False
         self._running = False
 
@@ -166,82 +240,103 @@ class RobotController:
         self._worker_thread.start()
 
     def _worker_loop(self):
-        """后台线程：串行发送命令 & 读取响应"""
+        """后台线程：逐条顺序执行，等 ok 再发下一条"""
+        get_logger().info("后台通信线程已启动")
         buffer = ""
         while self._running and self._serial and self._serial.is_open:
             try:
-                # 发送队列中的命令
-                try:
-                    cmd = self._cmd_queue.get(timeout=0.05)
-                    if cmd:
-                        self._serial.write((cmd + self.CMD_TERMINATOR).encode("utf-8"))
-                        self._serial.flush()
-                except queue.Empty:
-                    pass
+                # 消化响应
+                buffer = self._drain_responses(buffer)
 
-                # 读取响应
-                if self._serial.in_waiting:
-                    data = self._serial.read(self._serial.in_waiting).decode("utf-8", errors="ignore")
-                    buffer += data
-                    while "\n" in buffer:
-                        line, buffer = buffer.split("\n", 1)
-                        line = line.strip()
-                        if line:
-                            self._response_queue.put(line)
-                            self._notify_response(line)
+                # 取一条命令
+                try:
+                    cmd = self._cmd_queue.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+
+                if not cmd or not cmd.strip():
+                    continue
+
+                # 发送前清空旧响应
+                while not self._response_queue.empty():
+                    try:
+                        self._response_queue.get_nowait()
+                    except queue.Empty:
+                        break
+
+                # 发送
+                self._serial.write((cmd + self.CMD_TERMINATOR).encode("utf-8"))
+                self._serial.flush()
+                get_logger().info(f"串口已写: {cmd}")
+
+                # 等待 ok（或错误）
+                timeout = 5.0
+                start = time.time()
+                while time.time() - start < timeout:
+                    buffer = self._drain_responses(buffer)
+                    # 检查是否收到 ok
+                    try:
+                        resp = self._response_queue.get(timeout=0.05)
+                        if resp == self.RESP_OK:
+                            break
+                        elif "unknow" in resp.lower() or "beyond" in resp.lower():
+                            get_logger().warn(f"命令被拒绝: {resp}", cmd)
+                            break
+                    except queue.Empty:
+                        pass
 
             except serial.SerialException:
+                get_logger().error("串口通信异常，连接断开")
                 self._connected = False
                 self._notify_error("串口通信异常，连接断开")
                 break
             except Exception as e:
+                get_logger().error(f"通信错误", str(e))
                 self._notify_error(f"通信错误: {e}")
+
+    def _drain_responses(self, buffer: str) -> str:
+        """读取所有可用的串口响应，返回未处理完的残留"""
+        if not self._serial or not self._serial.is_open:
+            return buffer
+        while self._serial.in_waiting:
+            data = self._serial.read(self._serial.in_waiting).decode("utf-8", errors="ignore")
+            buffer += data
+        while "\n" in buffer:
+            line, buffer = buffer.split("\n", 1)
+            line = line.strip()
+            if line:
+                get_logger().recv("收到", line)
+                if line.lower() != "wait":
+                    self._response_queue.put(line)
+                self._notify_response(line)
+        return buffer
 
     # ---- 命令发送 ----
 
     def _send_raw(self, cmd: str):
         """直接发送原始命令（不排队）"""
-        if self._serial and self._serial.is_open:
+        if self._serial and self._serial.is_open and cmd and cmd.strip():
+            get_logger().send("直接发送", cmd)
             with self._lock:
                 self._serial.write((cmd + self.CMD_TERMINATOR).encode("utf-8"))
                 self._serial.flush()
 
-    def send_command(self, cmd: str, wait_ok: bool = False, timeout: float = 3.0) -> bool:
-        """
-        发送命令到队列
-
-        Args:
-            cmd: GCode 指令
-            wait_ok: 是否等待 ok 响应
-            timeout: 等待超时
-
-        Returns:
-            是否成功（仅在 wait_ok=True 时有意义）
-        """
+    def send_command(self, cmd: str) -> bool:
+        """发送命令到队列（纯异步，不阻塞主线程）"""
         if not self._connected:
-            self._notify_error("机械臂未连接")
             return False
-
+        if not cmd or not cmd.strip():
+            return False
+        get_logger().send("发送", cmd)
         self._cmd_queue.put(cmd)
-
-        if wait_ok:
-            start = time.time()
-            while time.time() - start < timeout:
-                try:
-                    resp = self._response_queue.get(timeout=0.1)
-                    if resp == self.RESP_OK:
-                        return True
-                    elif "unknow" in resp.lower():
-                        return False
-                except queue.Empty:
-                    pass
-            return False
         return True
 
     def send_gcode_line(self, line: str) -> bool:
         """发送单行 GCode（用于实时流式发送）"""
         if not self._connected:
+            get_logger().warn("发送失败：设备未连接", line)
             return False
+        get_logger().send("流式发送", line)
         self._cmd_queue.put(line)
         return True
 
@@ -249,11 +344,13 @@ class RobotController:
 
     def home(self) -> bool:
         """回 Home 位置"""
-        return self.send_command(self.CMD_HOME, wait_ok=True)
+        get_logger().info("执行 Home")
+        return self.send_command(self.CMD_HOME)
 
     def emergency_stop(self):
         """紧急停止"""
-        self._send_raw(self.CMD_EMERGENCY_STOP)  # 直接发送，不排队
+        get_logger().warn("🛑 紧急停止!")
+        self._send_raw(self.CMD_EMERGENCY_STOP)
         # 清空待发送队列
         while not self._cmd_queue.empty():
             try:
@@ -263,20 +360,12 @@ class RobotController:
 
     def set_work_origin(self):
         """设定当前点为工作原点"""
-        self.send_command(self.CMD_SET_ORIGIN, wait_ok=True)
+        self.send_command(self.CMD_SET_ORIGIN)
 
     def move_relative(self, x: float = 0, y: float = 0, z: float = 0,
-                      feed: float = 3000, linear: bool = True):
-        """
-        相对移动
-
-        Args:
-            x, y, z: 各轴位移 (mm)
-            feed: 速度 (mm/min)
-            linear: True=直线G1, False=快速G0
-        """
-        cmd_type = "G1" if linear else "G0"
-        parts = [cmd_type]
+                      feed: float = 3000):
+        """相对移动（异步）"""
+        parts = ["G1"]
         if x != 0:
             parts.append(f"X{x:.3f}")
         if y != 0:
@@ -284,21 +373,22 @@ class RobotController:
         if z != 0:
             parts.append(f"Z{z:.3f}")
         parts.append(f"F{feed:.0f}")
-        self.send_command(" ".join(parts), wait_ok=True)
+        self.send_command(" ".join(parts))
 
     def move_z_relative(self, dz: float, feed: float = 2000):
-        """Z轴相对移动"""
-        self.send_command("G91", wait_ok=True)
-        self.move_relative(z=dz, feed=feed, linear=True)
-        self.send_command("G90", wait_ok=True)
+        """Z轴相对移动（异步，不阻塞）"""
+        get_logger().info(f"Z轴相对移动: {dz:+.1f}mm")
+        self.send_command("G91")
+        self.send_command(f"G1 Z{dz:.3f} F{feed:.0f}")
+        self.send_command("G90")
 
     def set_pen_down(self, z: float):
         """下笔到指定 Z 高度"""
-        self.send_command(f"G1 Z{z:.3f} F2000", wait_ok=True)
+        self.send_command(f"G1 Z{z:.3f} F2000")
 
     def set_pen_up(self, safe_z: float = 10.0):
         """抬笔到安全高度"""
-        self.send_command(f"G0 Z{safe_z:.3f} F3000", wait_ok=True)
+        self.send_command(f"G0 Z{safe_z:.3f} F3000")
 
     def move_to(self, x: float, y: float, z: float, linear: bool = True, feed: float = 3000):
         """
@@ -330,5 +420,6 @@ class RobotController:
             self.on_response(line)
 
     def _notify_error(self, msg: str):
+        get_logger().error(msg)
         if self.on_error:
             self.on_error(msg)

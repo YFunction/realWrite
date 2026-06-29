@@ -73,7 +73,10 @@ class GCodeGenerator:
 
     def _speed_to_feed(self, speed: float, canvas_w: int) -> float:
         """速度映射到进给速率 (mm/min)"""
-        # 将像素速度映射到 mm/min
+        # 首点或静止时使用默认进给速率
+        if speed < 0.5:
+            return self.feed_rate
+
         real_size = self.BASE_SIZE_MM * self.scale
         scale_factor = real_size / canvas_w  # mm per pixel
 
@@ -81,7 +84,7 @@ class GCodeGenerator:
         mm_per_min = mm_per_sec * 60.0
 
         # 限制在一个合理范围
-        return max(100, min(mm_per_min, 5000))
+        return max(200, min(mm_per_min, 5000))
 
     def generate(self, strokes: List[Stroke],
                  canvas_width: int, canvas_height: int) -> str:
@@ -116,7 +119,7 @@ class GCodeGenerator:
 
         # 抬刀到安全高度（+工作高度）
         safe_z_total = self.safe_z + self.work_height
-        lines.append(f"G0 Z{safe_z_total:.3f}  ; 抬刀到安全高度")
+        lines.append(f"G0 Z{safe_z_total:.3f} F{self.travel_feed}  ; 抬刀到安全高度")
         lines.append("")
 
         # --- 逐笔画生成 ---
@@ -139,9 +142,10 @@ class GCodeGenerator:
 
             # 下刀
             z_depth = self._pressure_to_z(first_pt.pressure) + self.work_height
-            lines.append(f"G1 Z{z_depth:.3f} F{self.travel_feed}  ; 下刀")
+            lines.append(f"G1 X{mm_x:.3f} Y{mm_y:.3f} Z{z_depth:.3f} F{self.travel_feed}  ; 下刀")
 
-            # 逐点生成 GCode
+            # 逐点生成 GCode（仅在进给速率变化较大时输出 F）
+            last_feed = -1
             for i, pt in enumerate(stroke.points):
                 mm_x, mm_y = self._canvas_to_mm(
                     pt.x, pt.y, canvas_width, canvas_height
@@ -149,22 +153,23 @@ class GCodeGenerator:
                 z_depth = self._pressure_to_z(pt.pressure) + self.work_height
                 feed = self._speed_to_feed(pt.speed, canvas_width)
 
-                if i == 0:
-                    # 第一个点已经下刀
+                # 只在进给变化 >20% 或首个点时输出 F
+                show_feed = (i == 0 or abs(feed - last_feed) / max(feed, 1) > 0.2)
+                last_feed = feed
+
+                if show_feed:
                     lines.append(f"G1 X{mm_x:.3f} Y{mm_y:.3f} Z{z_depth:.3f} "
                                  f"F{feed:.0f}")
                 else:
-                    lines.append(f"G1 X{mm_x:.3f} Y{mm_y:.3f} Z{z_depth:.3f} "
-                                 f"F{feed:.0f}")
+                    lines.append(f"G1 X{mm_x:.3f} Y{mm_y:.3f} Z{z_depth:.3f}")
 
             # 抬刀
-            lines.append(f"G0 Z{safe_z_total:.3f}  ; 抬刀")
+            lines.append(f"G0 Z{safe_z_total:.3f} F{self.travel_feed}  ; 抬刀")
             lines.append("")
 
         # --- GCode 尾部 ---
         lines.append("; --- End of program ---")
-        lines.append(f"G0 Z{safe_z_total:.3f}  ; 抬刀到安全高度")
-        lines.append("G0 X0 Y0   ; 回原点")
+        lines.append(f"G0 Z{safe_z_total:.3f} F{self.travel_feed}  ; 抬刀回安全高度")
         lines.append("M2         ; 程序结束")
         lines.append("")
 

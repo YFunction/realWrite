@@ -7,12 +7,13 @@ robot_panel.py - 机械臂控制面板
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGroupBox,
     QPushButton, QComboBox, QLabel, QDoubleSpinBox,
-    QGridLayout, QMessageBox, QFrame, QSizePolicy
+    QTextEdit, QGridLayout, QMessageBox, QFrame, QSizePolicy
 )
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QFont, QColor
 
 from .robot_controller import RobotController
+from .log_manager import LogManager, LogEntry
 
 
 class RobotPanel(QWidget):
@@ -22,6 +23,7 @@ class RobotPanel(QWidget):
     robot_connected = pyqtSignal(bool)      # 连接状态变化
     work_height_changed = pyqtSignal(float)  # 工作高度变化
     calibration_complete = pyqtSignal()      # 校准完成
+    _log_received = pyqtSignal(str)          # 日志条目（线程安全）
 
     STEPS = [0.1, 0.5, 1.0, 5.0, 10.0]     # Z轴步长选项 (mm)
 
@@ -91,15 +93,22 @@ class RobotPanel(QWidget):
         calib_layout = QVBoxLayout()
         calib_layout.setSpacing(4)
 
-        # 步长选择
-        step_row = QHBoxLayout()
-        step_row.addWidget(QLabel("步长:"))
+        # 方向键网格 (XY平面 + Z) + 步长
         self.step_buttons = []
+
+        #        Y+
+        #   X-    ▲    X+
+        #        Y-
+        move_grid = QGridLayout()
+        move_grid.setSpacing(2)
+
+        # --- 步长选择 ---
+        step_label = QLabel("步长:")
+        move_grid.addWidget(step_label, 0, 0)
         for i, s in enumerate(self.STEPS):
             btn = QPushButton(f"{s}")
             btn.setCheckable(True)
-            btn.setFixedWidth(45)
-            btn.setToolTip(f"Z轴步长 {s} mm")
+            btn.setFixedWidth(40)
             btn.clicked.connect(lambda checked, idx=i: self._select_step(idx))
             if i == self._step_index:
                 btn.setChecked(True)
@@ -108,18 +117,40 @@ class RobotPanel(QWidget):
                     "font-weight: bold; border-radius: 3px; }"
                 )
             self.step_buttons.append(btn)
-            step_row.addWidget(btn)
-        calib_layout.addLayout(step_row)
+            move_grid.addWidget(btn, 0, i + 1)
+        move_grid.addWidget(QLabel("mm"), 0, len(self.STEPS) + 1)
+
+        # XY 四方向
+        self.btn_y_plus = self._make_dir_btn("↑ Y+", "#4CAF50", self._move_y_plus)
+        move_grid.addWidget(self.btn_y_plus, 1, 3)
+
+        self.btn_x_minus = self._make_dir_btn("← X-", "#2196F3", self._move_x_minus)
+        move_grid.addWidget(self.btn_x_minus, 2, 2)
+
+        self.btn_home_xy = QPushButton("●")
+        self.btn_home_xy.setFixedSize(44, 44)
+        self.btn_home_xy.setStyleSheet(
+            "QPushButton { background: #ccc; border-radius: 22px; }"
+        )
+        self.btn_home_xy.setEnabled(False)
+        move_grid.addWidget(self.btn_home_xy, 2, 3)
+
+        self.btn_x_plus = self._make_dir_btn("→ X+", "#2196F3", self._move_x_plus)
+        move_grid.addWidget(self.btn_x_plus, 2, 4)
+
+        self.btn_y_minus = self._make_dir_btn("↓ Y-", "#4CAF50", self._move_y_minus)
+        move_grid.addWidget(self.btn_y_minus, 3, 3)
+
+        calib_layout.addLayout(move_grid)
 
         # Z轴上下控制
         z_move_row = QHBoxLayout()
-
         self.z_up_btn = QPushButton("▲ Z+ (抬)")
         self.z_up_btn.setStyleSheet(
             "QPushButton { padding: 8px; border-radius: 4px; background: #e3f2fd; }"
             "QPushButton:hover { background: #bbdefb; }"
         )
-        self.z_up_btn.clicked.connect(self._z_up)
+        self.z_up_btn.clicked.connect(self._move_z_plus)
         z_move_row.addWidget(self.z_up_btn)
 
         self.z_down_btn = QPushButton("▼ Z- (降)")
@@ -127,7 +158,7 @@ class RobotPanel(QWidget):
             "QPushButton { padding: 8px; border-radius: 4px; background: #fff3e0; }"
             "QPushButton:hover { background: #ffe0b2; }"
         )
-        self.z_down_btn.clicked.connect(self._z_down)
+        self.z_down_btn.clicked.connect(self._move_z_minus)
         z_move_row.addWidget(self.z_down_btn)
         calib_layout.addLayout(z_move_row)
 
@@ -174,8 +205,8 @@ class RobotPanel(QWidget):
         layout.addWidget(self.calib_group)
 
         # ---- 3. 急停 & Home ----
-        ctrl_group = QGroupBox("3. 控制")
-        ctrl_group.setEnabled(False)
+        self.ctrl_group = QGroupBox("3. 控制")
+        self.ctrl_group.setEnabled(False)
         ctrl_layout = QHBoxLayout()
         ctrl_layout.setSpacing(8)
 
@@ -200,20 +231,22 @@ class RobotPanel(QWidget):
         self.estop_btn.clicked.connect(self._emergency_stop)
         ctrl_layout.addWidget(self.estop_btn)
 
-        ctrl_group.setLayout(ctrl_layout)
-        layout.addWidget(ctrl_group)
+        self.ctrl_group.setLayout(ctrl_layout)
+        layout.addWidget(self.ctrl_group)
 
         # ---- 4. 实时日志 ----
-        log_group = QGroupBox("状态日志")
+        log_group = QGroupBox("通信日志")
         log_layout = QVBoxLayout()
-        self.log_label = QLabel("等待连接...")
-        self.log_label.setWordWrap(True)
-        self.log_label.setStyleSheet(
-            "font-size: 11px; color: #666; padding: 4px; "
-            "background: #fafafa; border-radius: 3px; "
-            "min-height: 30px;"
+        self.log_text = QTextEdit()
+        self.log_text.setReadOnly(True)
+        self.log_text.document().setMaximumBlockCount(500)
+        self.log_text.setFont(QFont("Consolas", 9))
+        self.log_text.setStyleSheet(
+            "QTextEdit { background: #1e1e1e; color: #d4d4d4; "
+            "border: 1px solid #333; border-radius: 4px; padding: 4px; }"
         )
-        log_layout.addWidget(self.log_label)
+        self.log_text.setMinimumHeight(120)
+        log_layout.addWidget(self.log_text)
         log_group.setLayout(log_layout)
         layout.addWidget(log_group)
 
@@ -225,6 +258,21 @@ class RobotPanel(QWidget):
         self._controller.on_disconnected = self._on_disconnected
         self._controller.on_error = self._on_error
         self._controller.on_response = self._on_response
+        # 日志通过 Qt 信号安全跨线程传递
+        self._log_received.connect(self._append_log_html)
+        LogManager().subscribe(self._on_log_entry)
+
+    def _add_log(self, msg: str):
+        """添加简单状态日志（主线程安全）"""
+        self._log_received.emit(f'<span style="color:#aaa">{msg}</span>')
+
+    def _on_log_entry(self, entry: LogEntry):
+        """从任意线程接收日志 → 通过信号转到主线程"""
+        self._log_received.emit(entry.format_ui())
+
+    def _append_log_html(self, html: str):
+        """在主线程中安全更新 UI"""
+        self.log_text.append(html)
 
     # ---- 连接 ----
 
@@ -233,17 +281,18 @@ class RobotPanel(QWidget):
         self.port_combo.clear()
         ports = RobotController.list_ports()
         if ports:
-            self.port_combo.addItems(ports)
+            for device, desc in ports:
+                self.port_combo.addItem(f"{device} - {desc}", device)
         else:
-            self.port_combo.addItem("(未检测到串口)")
+            self.port_combo.addItem("(未检测到串口)", "")
 
     def _toggle_connection(self):
         """切换连接/断开"""
         if self._controller.is_connected:
             self._controller.disconnect()
         else:
-            port = self.port_combo.currentText()
-            if not port or port.startswith("("):
+            port = self.port_combo.currentData()
+            if not port:
                 QMessageBox.warning(self, "错误", "请选择有效的串口")
                 return
             self.connect_btn.setEnabled(False)
@@ -271,12 +320,8 @@ class RobotPanel(QWidget):
         self.conn_status.setText(f"🟢 已连接: {port}")
         self.conn_status.setStyleSheet("color: #4CAF50; font-weight: bold; padding: 2px;")
         self.calib_group.setEnabled(True)
-        self.calib_group.findChild(QGroupBox, "").setEnabled(True)
-        # 启用 control group
-        for child in self.findChildren(QGroupBox):
-            if child.title() == "3. 控制":
-                child.setEnabled(True)
-        self.log_label.setText("✅ 机械臂已连接。请校准工作高度。")
+        self.ctrl_group.setEnabled(True)
+        self._add_log("✅ 机械臂已连接。请校准工作高度。")
         self.robot_connected.emit(True)
 
     def _on_disconnected(self):
@@ -292,64 +337,105 @@ class RobotPanel(QWidget):
         self.conn_status.setText("⚪ 未连接")
         self.conn_status.setStyleSheet("font-weight: bold; padding: 2px;")
         self.calib_group.setEnabled(False)
-        for child in self.findChildren(QGroupBox):
-            if child.title() == "3. 控制":
-                child.setEnabled(False)
+        self.ctrl_group.setEnabled(False)
         self._calibrated = False
         self.calib_status.setText("⚠ 请先校准工作高度")
-        self.log_label.setText("机械臂已断开。")
+        self._add_log("机械臂已断开。")
         self.robot_connected.emit(False)
 
     def _on_error(self, msg: str):
         """错误回调"""
-        self.log_label.setText(f"❌ {msg}")
-        self.log_label.setStyleSheet(
-            "font-size: 11px; color: #F44336; padding: 4px; "
-            "background: #fff5f5; border-radius: 3px; min-height: 30px;"
-        )
+        self._add_log(f"❌ {msg}")
 
     def _on_response(self, line: str):
         """响应回调"""
-        self.log_label.setText(f"← {line}")
-        self.log_label.setStyleSheet(
-            "font-size: 11px; color: #666; padding: 4px; "
-            "background: #fafafa; border-radius: 3px; min-height: 30px;"
-        )
+        self._add_log(f"← {line}")
 
     # ---- 步长选择 ----
 
     def _select_step(self, idx: int):
-        """选择 Z 轴步长"""
+        """选择步长"""
         self._step_index = idx
-        for i, btn in enumerate(self.step_buttons):
-            btn.setChecked(i == idx)
-            if i == idx:
-                btn.setStyleSheet(
-                    "QPushButton:checked { background: #2196F3; color: white; "
-                    "font-weight: bold; border-radius: 3px; }"
-                )
-            else:
-                btn.setStyleSheet("")
+        for btn in self.step_buttons:
+            btn.setChecked(False)
+            btn.setStyleSheet("")
+        self.step_buttons[idx].setChecked(True)
+        self.step_buttons[idx].setStyleSheet(
+            "QPushButton:checked { background: #2196F3; color: white; "
+            "font-weight: bold; border-radius: 3px; }"
+        )
 
     @property
     def current_step(self) -> float:
         return self.STEPS[self._step_index]
 
-    # ---- Z 轴运动 ----
+    def _make_dir_btn(self, text: str, color: str, handler):
+        """创建方向按钮"""
+        btn = QPushButton(text)
+        btn.setFixedSize(44, 44)
+        btn.setStyleSheet(
+            f"QPushButton {{ background: {color}; color: white; "
+            f"font-weight: bold; border-radius: 4px; font-size: 11px; }}"
+            f"QPushButton:hover {{ background: {self._darken(color)}; }}"
+        )
+        btn.clicked.connect(handler)
+        return btn
 
-    def _z_up(self):
-        """Z 轴上升"""
-        step = self.current_step
-        self._controller.move_z_relative(step)
-        self._current_z += step
-        self._update_z_display()
+    @staticmethod
+    def _darken(hex_color: str) -> str:
+        """颜色加深 15%"""
+        c = QColor(hex_color)
+        return c.darker(115).name()
 
-    def _z_down(self):
-        """Z 轴下降"""
-        step = self.current_step
-        self._controller.move_z_relative(-step)
-        self._current_z -= step
+    # ---- XY 移动 ----
+
+    def _move_x_plus(self):
+        s = self.current_step
+        self._controller.send_command("G91")
+        self._controller.send_command(f"G1 X{s:.1f} Y0 Z0 F3000")
+        self._controller.send_command("G90")
+        self._add_log(f"X+ {s}mm")
+
+    def _move_x_minus(self):
+        s = self.current_step
+        self._controller.send_command("G91")
+        self._controller.send_command(f"G1 X-{s:.1f} Y0 Z0 F3000")
+        self._controller.send_command("G90")
+        self._add_log(f"X- {s}mm")
+
+    def _move_y_plus(self):
+        s = self.current_step
+        self._controller.send_command("G91")
+        self._controller.send_command(f"G1 X0 Y{s:.1f} Z0 F3000")
+        self._controller.send_command("G90")
+        self._add_log(f"Y+ {s}mm")
+
+    def _move_y_minus(self):
+        s = self.current_step
+        self._controller.send_command("G91")
+        self._controller.send_command(f"G1 X0 Y-{s:.1f} Z0 F3000")
+        self._controller.send_command("G90")
+        self._add_log(f"Y- {s}mm")
+
+    # ---- Z 轴移动 ----
+
+    def _move_z_plus(self):
+        s = self.current_step
+        self._controller.send_command("G91")
+        self._controller.send_command(f"G1 X0 Y0 Z{s:.1f} F2000")
+        self._controller.send_command("G90")
+        self._current_z += s
         self._update_z_display()
+        self._add_log(f"Z+ {s}mm")
+
+    def _move_z_minus(self):
+        s = self.current_step
+        self._controller.send_command("G91")
+        self._controller.send_command(f"G1 X0 Y0 Z-{s:.1f} F2000")
+        self._controller.send_command("G90")
+        self._current_z -= s
+        self._update_z_display()
+        self._add_log(f"Z- {s}mm")
 
     def _update_z_display(self):
         self.z_display.setText(f"当前 Z: {self._current_z:.2f} mm")
@@ -357,8 +443,13 @@ class RobotPanel(QWidget):
     # ---- 工作高度 ----
 
     def _set_work_height(self):
-        """设定当前 Z 为工作高度"""
+        """设定当前 Z 为工作高度
+        G92 之后 DexArm 坐标原点=当前点，后续命令直接用 GCode Z 值。
+        工作高度偏移仅用于导出 GCode 文件时加到 Z 坐标上。
+        """
+        # 记录物理偏移供 GCode 导出使用
         self._controller.work_height_offset = self._current_z
+        # G92：告诉 DexArm 当前点就是原点
         self._controller.set_work_origin()
         self._current_z = 0.0
         self._update_z_display()
@@ -366,7 +457,7 @@ class RobotPanel(QWidget):
         self._calibrated = True
         self.calib_status.setText("✅ 工作高度已校准")
         self.calib_status.setStyleSheet("color: #4CAF50; font-weight: bold;")
-        self.log_label.setText(
+        self._add_log(
             f"✅ 工作高度校准完成: {self._controller.work_height_offset:.1f} mm"
         )
         self.work_height_changed.emit(self._controller.work_height_offset)
@@ -390,17 +481,12 @@ class RobotPanel(QWidget):
             self._controller.home()
             self._current_z = 0.0
             self._update_z_display()
-            self.log_label.setText("🏠 正在回 Home...")
+            self._add_log("🏠 正在回 Home...")
 
     def _emergency_stop(self):
         """紧急停止"""
         self._controller.emergency_stop()
-        self.log_label.setText("🛑 紧急停止！所有运动已中断")
-        self.log_label.setStyleSheet(
-            "font-size: 12px; color: #F44336; padding: 4px; "
-            "background: #ffebee; border-radius: 3px; min-height: 30px; "
-            "font-weight: bold;"
-        )
+        self._add_log("🛑 紧急停止！所有运动已中断")
         # 重置连接状态（急停后需要重新校准）
         self._calibrated = False
         self.calib_status.setText("⚠ 急停后请重新校准工作高度")

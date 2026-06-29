@@ -77,6 +77,18 @@ class MainWindow(QMainWindow):
         # 机械臂控制器
         self.robot = RobotController()
 
+        # 流式发送去重用
+        self._last_stream_x = 0.0
+        self._last_stream_y = 0.0
+        self._last_stream_z = 0.0
+
+        # 初始化日志文件
+        from .log_manager import log
+        log().set_log_file(os.path.join(
+            os.path.dirname(os.path.dirname(__file__)), "logs", "realwrite.log"
+        ))
+        log().info("RealWrite 启动")
+
         # 当前文件路径
         self._current_filepath: str = ""
 
@@ -640,31 +652,41 @@ class MainWindow(QMainWindow):
         mm_x, mm_y = self.gcode_gen._canvas_to_mm(x_px, y_px, cw, ch)
         z_gcode = self.gcode_gen._pressure_to_z(pressure)
 
-        # G0 移动到起点上方（安全高度）
-        safe_z = self.gcode_gen.safe_z + self.robot.work_height_offset
-        self.robot.send_command(f"G0 X{mm_x:.3f} Y{mm_y:.3f} Z{safe_z:.3f} F3000")
-        # 下笔
-        actual_z = self.robot.work_height_offset + z_gcode
-        self.robot.send_command(f"G1 Z{actual_z:.3f} F2000")
+        self._last_stream_x = mm_x
+        self._last_stream_y = mm_y
+        self._last_stream_z = z_gcode
+
+        # G92后坐标系已对齐，直接用GCode值
+        self.robot.send_command(f"G0 X{mm_x:.3f} Y{mm_y:.3f} Z{self.gcode_gen.safe_z:.3f} F3000")
+        self.robot.send_command(f"G1 X{mm_x:.3f} Y{mm_y:.3f} Z{z_gcode:.3f} F2000")
 
     def _on_stream_move(self, x_px: float, y_px: float, pressure: float):
-        """笔画进行中：跟随路径"""
+        """笔画进行中：跟随路径（去重：移动<0.3mm不发）"""
         if not self.canvas.streaming_enabled or not self.robot.is_connected:
             return
         cw = self.canvas.canvas_size()
         ch = self.canvas.canvas_size()
         mm_x, mm_y = self.gcode_gen._canvas_to_mm(x_px, y_px, cw, ch)
         z_gcode = self.gcode_gen._pressure_to_z(pressure)
-        actual_z = self.robot.work_height_offset + z_gcode
 
-        self.robot.send_command(f"G1 X{mm_x:.3f} Y{mm_y:.3f} Z{actual_z:.3f} F3000")
+        # 距离去重：太近就不发（0.05mm = 50μm 精度）
+        dx = mm_x - self._last_stream_x
+        dy = mm_y - self._last_stream_y
+        dz = z_gcode - self._last_stream_z
+        if dx*dx + dy*dy + dz*dz < 0.0025:  # 0.05mm 阈值
+            return
+
+        self._last_stream_x = mm_x
+        self._last_stream_y = mm_y
+        self._last_stream_z = z_gcode
+
+        self.robot.send_command(f"G1 X{mm_x:.3f} Y{mm_y:.3f} Z{z_gcode:.3f} F3000")
 
     def _on_stream_up(self):
         """笔画结束：抬笔"""
         if not self.canvas.streaming_enabled or not self.robot.is_connected:
             return
-        safe_z = self.gcode_gen.safe_z + self.robot.work_height_offset
-        self.robot.send_command(f"G0 Z{safe_z:.3f} F3000")
+        self.robot.send_command(f"G0 Z{self.gcode_gen.safe_z:.3f} F3000")
 
     # ---- 视图操作 ----
 
