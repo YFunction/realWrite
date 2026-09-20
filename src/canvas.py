@@ -5,17 +5,21 @@ canvas.py - 绘图画布
 1. 接收并处理手写笔 QTabletEvent（位置/压感/倾斜）
 2. 渲染所有笔画（压感影响线宽和透明度）
 3. 实时流式发送指令到机械臂（可选）
+4. 速度自适应连续密度插值：目标点间距 = f(书写速度)，
+   快写→密间距→多点，慢写→疏间距→少点，输出密度连续变化
 """
 
+import math
+from collections import deque
 from PyQt5.QtWidgets import QWidget, QSizePolicy
-from PyQt5.QtCore import Qt, QPointF, QRectF, pyqtSignal
+from PyQt5.QtCore import Qt, QPointF, QRectF, pyqtSignal, QTimer
 from PyQt5.QtGui import (
     QPainter, QPen, QBrush, QColor, QPainterPath,
     QPaintEvent, QTabletEvent, QMouseEvent, QFont
 )
 
 from .stroke import Stroke
-from typing import List, Optional, Callable, Tuple, Any
+from typing import List, Optional, Callable, Tuple, Any, Dict
 
 
 class DrawingCanvas(QWidget):
@@ -63,6 +67,32 @@ class DrawingCanvas(QWidget):
         # 预览相关
         self._preview_enabled = True
         self._last_point: Optional[QPointF] = None
+
+        # 速度自适应连续密度采样
+        # ─────────────────────────────
+        # 原理：目标点间距 = f(书写速度)，f 是 C¹ 连续单调递减函数。
+        #
+        #   慢写（精雕、顿笔）→ spacing_max → 硬件原始密度，不插值
+        #   快写（连笔、飞白）→ spacing_min → 密集采样捕捉细节
+        #
+        # 插值数量 n = round(相邻硬件点距离 / 目标间距) - 1
+        # 该值随速度和距离连续变化，不存在离散"倍率"。
+        #
+        # 速度估算：滑动窗口移动平均，消除逐点抖动。
+        # ─────────────────────────────
+        self.target_spacing_min = 0.4    # 最高密度时的目标点间距 (px)
+        self.target_spacing_max = 2.0    # 最低密度时的目标点间距 (px)
+        self.interp_speed_low = 25.0     # 低于此速度(px/s)使用最大间距（不插值）
+        self.interp_speed_high = 400.0   # 达到此速度(px/s)时使用最小间距
+        self.max_interp_per_seg = 10     # 单段最多插入点数（安全上限）
+        self._speed_window = deque(maxlen=8)  # 瞬时速度滑动窗口（≈40-60ms）
+        self._last_raw_point: Optional[Dict] = None
+
+        # 批量重绘定时器 — 避免高频点导致渲染卡顿
+        self._needs_repaint = False
+        self._repaint_timer = QTimer(self)
+        self._repaint_timer.setInterval(16)  # ~60fps
+        self._repaint_timer.timeout.connect(self._do_repaint)
 
         # 实时流式发送（机械臂）
         self.streaming_enabled = False
@@ -162,28 +192,147 @@ class DrawingCanvas(QWidget):
             pos.x(), pos.y(), pressure, timestamp,
             x_tilt, y_tilt, rotation
         )
+        # 记录首点，清空速度历史，供后续插值使用
+        self._speed_window.clear()
+        self._last_raw_point = {
+            'x': pos.x(), 'y': pos.y(),
+            'pressure': pressure, 'timestamp': timestamp,
+            'x_tilt': x_tilt, 'y_tilt': y_tilt, 'rotation': rotation,
+        }
+        # 启动批量重绘定时器
+        self._repaint_timer.start()
+        self._needs_repaint = False
         self.stroke_started.emit()
+
+    def _calc_target_spacing(self, smoothed_speed: float) -> float:
+        """
+        将平滑速度连续映射到目标点间距。
+
+        映射管道：
+          smoothed_speed → clamp → [0,1] → 余弦缓出 → [spacing_max, spacing_min]
+
+        速度区间（800px 画布 ≈ 100mm 实际尺寸）：
+          ≤ 25 px/s   : 停笔/极慢精雕 → spacing_max (3.0 px) → 不插值
+          25 ~ 200    : 正常书写      → 间距平滑收缩
+          200 ~ 400   : 快速连笔      → 间距快速缩小 → 密集插值
+          ≥ 400 px/s  : 极速飞白      → spacing_min (0.5 px) → 最高密度
+
+        C¹ 连续保证：在 low/high 两端一阶导数均为 0，间距变化无突变。
+
+        Returns:
+            目标点间距（像素），调用方用 距离/间距 得出插值数
+        """
+        if smoothed_speed <= self.interp_speed_low:
+            return self.target_spacing_max
+        if smoothed_speed >= self.interp_speed_high:
+            return self.target_spacing_min
+
+        # 归一化到 [0, 1]
+        t = (smoothed_speed - self.interp_speed_low) / (
+            self.interp_speed_high - self.interp_speed_low
+        )
+        # 余弦缓出：C¹ 连续，两端导数为 0
+        smooth_t = 0.5 - 0.5 * math.cos(t * math.pi)
+
+        # 连续映射：spacing_max（慢速）→ spacing_min（快速）
+        spacing = self.target_spacing_max - smooth_t * (
+            self.target_spacing_max - self.target_spacing_min
+        )
+        return spacing
 
     def _add_point_to_stroke(self, pos: QPointF, pressure: float,
                              timestamp: float, x_tilt: float, y_tilt: float,
                              rotation: float):
-        """向当前笔画添加采样点"""
+        """向当前笔画添加采样点 — 连续密度插值，每点携带书写速度"""
         if self._current_stroke is None:
             return
+
+        prev = self._last_raw_point
+        if prev is not None:
+            # ── 1. 瞬时速度 + 滑动窗口平滑 ──
+            dt = timestamp - prev['timestamp']
+            dx = pos.x() - prev['x']
+            dy = pos.y() - prev['y']
+            if dt > 0.0005:
+                instant_speed = math.sqrt(dx * dx + dy * dy) / dt
+            else:
+                instant_speed = 0.0
+
+            self._speed_window.append(instant_speed)
+            smoothed_speed = sum(self._speed_window) / len(self._speed_window)
+
+            # ── 2. 平滑速度 → 目标点间距（连续函数） ──
+            target_spacing = self._calc_target_spacing(smoothed_speed)
+
+            # ── 3. 距离 ÷ 间距 → 插值段数（连续变化） ──
+            dist = math.sqrt(dx * dx + dy * dy)
+            if target_spacing > 0.0 and dist > target_spacing:
+                n_segments = max(1, round(dist / target_spacing))
+                n_interp = min(n_segments - 1, self.max_interp_per_seg)
+            else:
+                n_interp = 0
+
+            # ── 4. 生成插值点，每个点携带平滑后的书写速度 ──
+            if n_interp > 0:
+                n_segments = n_interp + 1  # 总段数（含最终硬件点）
+                px, py = prev['x'], prev['y']
+                pp, pts = prev['pressure'], prev['timestamp']
+                pxt, pyt, pr = prev['x_tilt'], prev['y_tilt'], prev['rotation']
+
+                for i in range(1, n_segments):
+                    t = i / n_segments
+                    ix = px + dx * t
+                    iy = py + dy * t
+                    ip = pp + (pressure - pp) * t
+                    its = pts + dt * t
+                    ixt = pxt + (x_tilt - pxt) * t
+                    iyt = pyt + (y_tilt - pyt) * t
+                    ir = pr + (rotation - pr) * t
+
+                    self._current_stroke.add_point(
+                        ix, iy, ip, its, ixt, iyt, ir,
+                        speed=smoothed_speed
+                    )
+
+        # ── 5. 硬件采样点（同样携带平滑速度） ──
+        # 重新计算 smoothed_speed（如果 prev 为 None 则用 0）
+        if prev is not None:
+            s = sum(self._speed_window) / len(self._speed_window)
+        else:
+            s = 0.0
+
         self._current_stroke.add_point(
             pos.x(), pos.y(), pressure, timestamp,
-            x_tilt, y_tilt, rotation
+            x_tilt, y_tilt, rotation,
+            speed=s
         )
+
+        # 更新上一个硬件事件记录
+        self._last_raw_point = {
+            'x': pos.x(), 'y': pos.y(),
+            'pressure': pressure, 'timestamp': timestamp,
+            'x_tilt': x_tilt, 'y_tilt': y_tilt, 'rotation': rotation,
+        }
+
         self.stroke_updated.emit()
-        self.update()  # 触发重绘
+        self._needs_repaint = True
 
     def _end_stroke(self):
         """结束当前笔画"""
+        self._repaint_timer.stop()
+        self._last_raw_point = None
+        self._needs_repaint = False
         if self._current_stroke and len(self._current_stroke.points) > 0:
             self.strokes.append(self._current_stroke)
         self._current_stroke = None
         self.stroke_finished.emit()
-        self.update()
+        self.update()  # 最终完整重绘
+
+    def _do_repaint(self):
+        """定时器驱动的批量重绘 — 约 60fps，避免高频采样时渲染卡顿"""
+        if self._needs_repaint:
+            self._needs_repaint = False
+            self.update()
 
     def _save_undo_state(self):
         """保存当前状态到撤回栈"""
@@ -329,6 +478,10 @@ class DrawingCanvas(QWidget):
         self._save_undo_state()
         self.strokes.clear()
         self._current_stroke = None
+        self._last_raw_point = None
+        self._speed_window.clear()
+        self._needs_repaint = False
+        self._repaint_timer.stop()
         self.update()
 
     def set_pen_color(self, color: QColor):

@@ -72,10 +72,14 @@ class GCodeGenerator:
         return self.surface_z + pressure * (self.max_depth - self.surface_z)
 
     def _speed_to_feed(self, speed: float, canvas_w: int) -> float:
-        """速度映射到进给速率 (mm/min)"""
+        """速度映射到进给速率 (mm/min)
+
+        speed 参数：画布像素/秒（由 canvas 的连续密度插值写入）
+        返回：进给速率 mm/min，下限 1000、上限 5000
+        """
         # 首点或静止时使用默认进给速率
         if speed < 0.5:
-            return self.feed_rate
+            return max(self.feed_rate, 1000.0)
 
         real_size = self.BASE_SIZE_MM * self.scale
         scale_factor = real_size / canvas_w  # mm per pixel
@@ -83,8 +87,8 @@ class GCodeGenerator:
         mm_per_sec = speed * scale_factor
         mm_per_min = mm_per_sec * 60.0
 
-        # 限制在一个合理范围
-        return max(200, min(mm_per_min, 5000))
+        # 下限 1000 mm/min，上限 5000 mm/min
+        return max(1000.0, min(mm_per_min, 5000.0))
 
     def generate(self, strokes: List[Stroke],
                  canvas_width: int, canvas_height: int) -> str:

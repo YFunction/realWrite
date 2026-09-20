@@ -78,16 +78,22 @@ class Stroke:
 
     def add_point(self, x: float, y: float, pressure: float, timestamp: float,
                   x_tilt: float = 0.0, y_tilt: float = 0.0,
-                  rotation: float = 0.0):
-        """添加一个采样点并自动计算速度"""
-        speed = 0.0
-        if self.points:
-            prev = self.points[-1]
-            dt = timestamp - prev.timestamp
-            if dt > 0.001:
-                dx = x - prev.x
-                dy = y - prev.y
-                speed = math.sqrt(dx * dx + dy * dy) / dt
+                  rotation: float = 0.0, speed: float | None = None):
+        """添加一个采样点。
+
+        Args:
+            speed: 若为 None，从上一邻点自动计算瞬时速度；
+                   若传入数值，则直接使用（例如平滑后的书写速度）。
+        """
+        if speed is None:
+            speed = 0.0
+            if self.points:
+                prev = self.points[-1]
+                dt = timestamp - prev.timestamp
+                if dt > 0.001:
+                    dx = x - prev.x
+                    dy = y - prev.y
+                    speed = math.sqrt(dx * dx + dy * dy) / dt
 
         point = Point(
             x=x, y=y, pressure=pressure, timestamp=timestamp,

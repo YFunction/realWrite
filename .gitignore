@@ -1,0 +1,51 @@
+# ===== 隐私 / 密钥（严禁上传） =====
+.env
+.env.*
+*.env
+*.env.*
+!.env.example
+*secret*
+*credential*
+*.pem
+*.key
+*.p12
+*.pfx
+token.txt
+tokens.txt
+startClaude.bat
+*local*.bat
+!*local*.bat.example
+
+# ===== 虚拟环境 =====
+.venv/
+venv/
+env/
+ENV/
+.python-version
+
+# ===== Python 缓存与构建产物 =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ===== 本地运行日志 =====
+logs/
+*.log
+
+# ===== 编辑器 / IDE 本地配置 =====
+.vscode/
+.idea/
+.claude/
+*.swp
+
+# ===== 系统文件 =====
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -11,8 +11,8 @@ from PyQt5.QtWidgets import (
     QMainWindow, QToolBar, QStatusBar, QMenuBar, QMenu,
     QFileDialog, QMessageBox, QWidget, QVBoxLayout,
     QHBoxLayout, QPushButton, QColorDialog, QSpinBox,
-    QLabel, QDialog, QTextEdit, QSizePolicy, QScrollArea,
-    QSplitter, QAction, QCheckBox
+    QDoubleSpinBox, QLabel, QDialog, QTextEdit, QSizePolicy,
+    QScrollArea, QSplitter, QAction, QCheckBox
 )
 from PyQt5.QtCore import Qt, QSize
 from PyQt5.QtGui import QKeySequence, QColor, QIcon, QFont
@@ -24,6 +24,8 @@ from .gcode_generator import GCodeGenerator
 from .settings_dialog import SettingsDialog
 from .robot_controller import RobotController
 from .robot_panel import RobotPanel
+from .editor.editor_window import EditorWindow
+from .editor.gcode_document import GCodeDocument, GCodeStroke, GCodePoint
 
 
 class GCodePreviewDialog(QDialog):
@@ -76,6 +78,9 @@ class MainWindow(QMainWindow):
 
         # 机械臂控制器
         self.robot = RobotController()
+
+        # 编辑器窗口引用（延迟创建）
+        self._editor_window = None
 
         # 流式发送去重用
         self._last_stream_x = 0.0
@@ -252,6 +257,20 @@ class MainWindow(QMainWindow):
         zoom_reset_action.triggered.connect(self._zoom_reset)
         view_menu.addAction(zoom_reset_action)
 
+        # ---- 编辑器菜单 ----
+        editor_menu = menubar.addMenu("编辑器(&D)")
+
+        open_editor_action = QAction("GCode 点云编辑器...", self)
+        open_editor_action.setShortcut(QKeySequence("Ctrl+Shift+E"))
+        open_editor_action.triggered.connect(self._open_editor)
+        editor_menu.addAction(open_editor_action)
+
+        editor_menu.addSeparator()
+
+        import_to_editor_action = QAction("将当前笔画发送到编辑器", self)
+        import_to_editor_action.triggered.connect(self._send_strokes_to_editor)
+        editor_menu.addAction(import_to_editor_action)
+
         # ---- 帮助菜单 ----
         help_menu = menubar.addMenu("帮助(&H)")
 
@@ -318,6 +337,18 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self.pen_width_spin)
         toolbar.addWidget(QLabel("px"))
 
+        # 进笔深度
+        toolbar.addWidget(QLabel(" 深度:"))
+        self.depth_spin = QDoubleSpinBox()
+        self.depth_spin.setRange(-50, 0)
+        self.depth_spin.setValue(self.gcode_gen.max_depth)
+        self.depth_spin.setDecimals(1)
+        self.depth_spin.setSingleStep(0.5)
+        self.depth_spin.setSuffix(" mm")
+        self.depth_spin.setToolTip("最大雕刻深度（负值，越负越深）")
+        self.depth_spin.valueChanged.connect(self._on_depth_changed)
+        toolbar.addWidget(self.depth_spin)
+
         toolbar.addSeparator()
 
         # GCode 相关
@@ -349,6 +380,7 @@ class MainWindow(QMainWindow):
 
         # 连接机器人面板信号
         self.robot_panel.robot_connected.connect(self._on_robot_connected)
+        self.robot_panel.calibration_complete.connect(self._on_calibration_complete)
 
     # ---- 文件操作 ----
 
@@ -625,6 +657,14 @@ class MainWindow(QMainWindow):
             self.stream_check.setChecked(False)
             self.canvas.streaming_enabled = False
 
+    def _on_calibration_complete(self):
+        """校准完成后自动开启实时发送"""
+        self.stream_check.setChecked(True)
+
+    def _on_depth_changed(self, value: float):
+        """进笔深度调整"""
+        self.gcode_gen.max_depth = value
+
     def _toggle_streaming(self, enabled: bool):
         """切换实时发送"""
         if enabled and not self.robot_panel.is_calibrated:
@@ -754,6 +794,39 @@ class MainWindow(QMainWindow):
         self.points_label.setText(f"笔画: {strokes} | 点: {points}")
         self.status_label.setText("就绪")
         self._update_title()
+
+    # ---- 编辑器集成 ----
+
+    def _open_editor(self):
+        """打开 GCode 点云编辑器"""
+        if self._editor_window is None:
+            self._editor_window = EditorWindow(self)
+        self._editor_window.show()
+        self._editor_window.raise_()
+        self._editor_window.activateWindow()
+
+    def _send_strokes_to_editor(self):
+        """将当前画布上的笔画转换为 GCode 并发送到编辑器"""
+        strokes = self.canvas.get_all_strokes()
+        if not strokes:
+            QMessageBox.information(self, "提示", "画布为空，请先书写内容")
+            return
+
+        # 先生成 GCode 文本
+        gcode_text = self.gcode_gen.generate(
+            strokes,
+            self.canvas.canvas_size(),
+            self.canvas.canvas_size(),
+        )
+
+        # 打开编辑器并加载
+        if self._editor_window is None:
+            self._editor_window = EditorWindow(self)
+
+        self._editor_window._editor.load_gcode_text(gcode_text)
+        self._editor_window.show()
+        self._editor_window.raise_()
+        self._editor_window.activateWindow()
 
     def closeEvent(self, event):
         """关闭窗口时检查未保存内容"""
